@@ -23,27 +23,12 @@ const {
   validateAuthRequirements 
 } = require('./utils/auth_validation');
 
-const API_KEY = process.env.TWITTER_API_KEY || '';
+const { createTweetApi } = require('./utils/tweet_api');
+const { enabled: hasApi, fetchTweet, advancedSearch } = createTweetApi(process.env);
 const AUTH_TOKEN = process.env.X_AUTH_TOKEN || '';
 const TWEET_URL = process.env.TWEET_URL;
 
 // ─── HTTP Helpers ───────────────────────────────────────────────────────────
-
-function httpGet(url, headers = {}) {
-  return new Promise((resolve, reject) => {
-    const protocol = url.startsWith('https') ? https : http;
-    const req = protocol.get(url, { headers }, (res) => {
-      if (res.statusCode === 301 || res.statusCode === 302) {
-        return httpGet(res.headers.location, headers).then(resolve).catch(reject);
-      }
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => resolve({ statusCode: res.statusCode, body: data }));
-    });
-    req.on('error', reject);
-    req.setTimeout(30000, () => { req.destroy(); reject(new Error('Request timeout')); });
-  });
-}
 
 async function downloadFile(url, filepath) {
   return new Promise((resolve, reject) => {
@@ -67,27 +52,6 @@ async function downloadFile(url, filepath) {
 
 function sleep(ms) {
   return new Promise(r => setTimeout(r, ms));
-}
-
-// ─── Twitter API Helpers (fallback when Playwright fails) ────────────────────
-
-async function fetchTweet(tweetId) {
-  const res = await httpGet(
-    `https://api.twitterapi.io/twitter/tweets?tweet_ids=${tweetId}`,
-    { 'X-API-Key': API_KEY }
-  );
-  const data = JSON.parse(res.body);
-  if (data.status !== 'success' || !data.tweets || !data.tweets.length) {
-    throw new Error(`Failed to fetch tweet ${tweetId}: ${JSON.stringify(data)}`);
-  }
-  return data.tweets[0];
-}
-
-async function advancedSearch(query, cursor = null) {
-  let url = `https://api.twitterapi.io/twitter/tweet/advanced_search?query=${encodeURIComponent(query)}`;
-  if (cursor) url += `&cursor=${encodeURIComponent(cursor)}`;
-  const res = await httpGet(url, { 'X-API-Key': API_KEY });
-  return JSON.parse(res.body);
 }
 
 // ─── Text Processing ────────────────────────────────────────────────────────
@@ -231,7 +195,7 @@ async function downloadProfilePic(tweet, mediaDir) {
 
 // ─── Thread Detection & Fetching (API fallback) ─────────────────────────────
 // Primary: handled inside scrapeTweet() via GraphQL interception.
-// Fallback: fetchThreadTweets() uses twitterapi.io advanced search.
+// Fallback: fetchThreadTweets() uses the configured advanced search.
 
 async function fetchThreadTweets(tweet) {
   const authorUsername = tweet.author.userName;
@@ -242,6 +206,7 @@ async function fetchThreadTweets(tweet) {
   console.log(`  Searching thread with: ${query}`);
   let cursor = null;
   let pages = 0;
+  const seenCursors = new Set();
   const maxPages = 3;
 
   do {
@@ -251,6 +216,8 @@ async function fetchThreadTweets(tweet) {
       const tweets = data.tweets || [];
       for (const tw of tweets) allCandidates.push(tw);
       cursor = data.has_next_page ? data.next_cursor : null;
+      if (seenCursors.has(cursor)) break;
+      seenCursors.add(cursor);
       pages++;
       console.log(`  Page ${pages}: ${tweets.length} tweets found, ${allCandidates.length} total candidates`);
     } catch (e) {
@@ -477,7 +444,7 @@ function mergeThreads(pwThread, apiThread) {
 
 async function main() {
   if (!TWEET_URL) throw new Error('TWEET_URL environment variable is required');
-  if (!AUTH_TOKEN && !API_KEY) throw new Error('At least one of X_AUTH_TOKEN or TWITTER_API_KEY is required');
+  if (!AUTH_TOKEN && !hasApi) throw new Error('Set X_AUTH_TOKEN or the selected API key (BLIPBIRD_API_KEY for blipbird, otherwise TWITTER_API_KEY)');
 
   // FIXED: Use shared URL parsing utility with strict validation
   let urlParseResult;
@@ -501,7 +468,7 @@ async function main() {
   } else {
     console.log(`Tweet ID: ${tweetId}`);
   }
-  console.log(`Auth token: ${AUTH_TOKEN ? 'available' : 'not set'} | API key: ${API_KEY ? 'available' : 'not set'}`);
+  console.log(`Auth token: ${AUTH_TOKEN ? 'available' : 'not set'} | API key: ${hasApi ? 'available' : 'not set'}`);
 
   // ── Strategy: Run both methods, merge for most complete result ──
   // Both available → run in parallel, merge results
@@ -517,7 +484,7 @@ async function main() {
 
   // ── Run both methods in parallel when both credentials available ──
   // For article URLs: API is skipped (Playwright only)
-  if (AUTH_TOKEN && API_KEY && !isArticleUrl) {
+  if (AUTH_TOKEN && hasApi && !isArticleUrl) {
     console.log('\n[Strategy] Both credentials available — running Playwright + API in parallel...');
 
     const [pwOutcome, apiOutcome] = await Promise.allSettled([
@@ -615,7 +582,7 @@ async function main() {
       console.error(`[Strategy] Playwright failed: ${err.message}`);
     }
 
-  } else if (API_KEY) {
+  } else if (hasApi) {
     // ── API only ──
     try {
       console.log('\n[Strategy] API key only — using Twitter API...');
